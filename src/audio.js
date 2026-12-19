@@ -73,6 +73,12 @@ export class Sound {
     this.noise({ dur: 0.05, vol: 0.05, freq: 1400 });
   }
 
+  /** 迷雾里敌人走子的模糊提示：听得到，但不确定是什么 */
+  muffle() {
+    this.tone({ freq: 132, endFreq: 58, type: 'sine', dur: 0.26, vol: 0.075 });
+    this.noise({ dur: 0.2, vol: 0.045, freq: 430 });
+  }
+
   /** 走子时棋子划过棋盘的气声（吃子前奏） */
   slide() {
     this.noise({ dur: 0.13, vol: 0.055, freq: 1900, type: 'bandpass', q: 0.8 });

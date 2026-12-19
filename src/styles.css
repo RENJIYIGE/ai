@@ -899,6 +899,7 @@ body {
   border-color: rgba(99, 224, 196, 0.45);
 }
 .mv.hidden-move {
-  color: rgba(232, 229, 222, 0.34);
-  letter-spacing: 0.1em;
+  color: rgba(232, 229, 222, 0.4);
+  letter-spacing: 0.02em;
+  font-size: 11px;
 }

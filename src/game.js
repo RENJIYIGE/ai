@@ -60,6 +60,15 @@ export class Game {
     this.piecesGroup.name = 'pieces';
     this.scene.scene.add(this.piecesGroup);
     this.pieceMeshes = new Map();
+
+    // 迷雾：影子棋子（最后已知位置）
+    this.ghostsGroup = new THREE.Group();
+    this.ghostsGroup.name = 'ghosts';
+    this.scene.scene.add(this.ghostsGroup);
+    this.memory = { w: new Map(), b: new Map() };
+    this.ghostTemplates = new Map();
+    this.ghostMaterials = {};
+    this.questionTexture = null;
     this.shatters = new Set();
 
     this.animator = this.scene.animator;
@@ -205,11 +214,135 @@ export class Game {
     return this.state.turn;
   }
 
-  /** 重新计算迷雾视野并同步到棋盘 */
+  /** 重新计算迷雾视野，并更新影子的"最后已知位置" */
   refreshVisibility() {
     this.lastVisibility = this.visibility;
-    this.visibility = this.fog ? E.visibleSquares(this.state, this.viewColor) : null;
+
+    if (!this.fog) {
+      this.visibility = null;
+      this.board.setFog(null);
+      this.clearGhosts();
+      return;
+    }
+
+    this.visibility = E.visibleSquares(this.state, this.viewColor);
+    for (const color of ['w', 'b']) {
+      const mask = color === this.viewColor ? this.visibility : E.visibleSquares(this.state, color);
+      this.updateMemory(color, mask);
+    }
     this.board.setFog(this.visibility);
+    this.rebuildGhosts();
+  }
+
+  /** 对方棋子只有在被看见时才更新记忆；看不见的格子保留"最后一次看到" */
+  updateMemory(color, mask) {
+    const mem = this.memory[color];
+    const ply = this.history.length;
+    for (let sq = 0; sq < 64; sq++) {
+      if (!mask[sq]) continue;
+      const piece = this.state.board[sq];
+      if (piece && E.colorOf(piece) !== color) mem.set(sq, { type: E.typeOf(piece), ply });
+      else mem.delete(sq);
+    }
+    // 太旧的记忆淡出，避免棋盘上堆满过时的影子
+    for (const [sq, entry] of mem) {
+      if (ply - entry.ply > 14) mem.delete(sq);
+    }
+  }
+
+  ghostMaterial(color) {
+    if (!this.ghostMaterials[color]) {
+      this.ghostMaterials[color] = new THREE.MeshStandardMaterial({
+        color: color === 'w' ? 0xdfd8c8 : 0x8b91a8,
+        roughness: 0.75,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+        toneMapped: false,
+      });
+    }
+    return this.ghostMaterials[color];
+  }
+
+  ghostTemplate(type, color) {
+    const key = `${color}${type}`;
+    let tpl = this.ghostTemplates.get(key);
+    if (!tpl) {
+      tpl = createPieceMesh(type, color);
+      tpl.traverse((obj) => {
+        if (!obj.isMesh) return;
+        obj.castShadow = false;
+        obj.receiveShadow = false;
+        obj.material = this.ghostMaterial(color);
+      });
+      this.ghostTemplates.set(key, tpl);
+    }
+    return tpl;
+  }
+
+  getQuestionTexture() {
+    if (this.questionTexture !== null) return this.questionTexture;
+    if (typeof document === 'undefined') return null;
+    const size = 96;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, size, size);
+    ctx.fillStyle = 'rgba(240, 226, 196, 0.9)';
+    ctx.font = '600 64px "Georgia", serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('?', size / 2, size / 2 + 4);
+    this.questionTexture = new THREE.CanvasTexture(canvas);
+    this.questionTexture.colorSpace = THREE.SRGBColorSpace;
+    return this.questionTexture;
+  }
+
+  clearGhosts() {
+    while (this.ghostsGroup.children.length) {
+      this.ghostsGroup.remove(this.ghostsGroup.children[0]);
+    }
+  }
+
+  /** 在看不见的格子上渲染"最后已知位置"的影子棋子 */
+  rebuildGhosts() {
+    this.clearGhosts();
+    if (!this.fog) return;
+    const mem = this.memory[this.viewColor];
+    if (!mem || !mem.size) return;
+    const enemy = this.viewColor === 'w' ? 'b' : 'w';
+    const question = this.getQuestionTexture();
+
+    for (const [sq, entry] of mem) {
+      if (this.visibility && this.visibility[sq]) continue; // 看得见就不需要影子
+      if (this.state.board[sq] && this.visibility && this.visibility[sq]) continue;
+
+      const ghost = this.ghostTemplate(entry.type, enemy).clone(true);
+      const pos = squareToWorld(sq);
+      ghost.position.copy(pos);
+      if (entry.type === 'n') {
+        const inward = (sq & 7) < 4 ? 0.45 : -0.45;
+        ghost.rotation.y += enemy === 'w' ? -inward : inward;
+      }
+      this.ghostsGroup.add(ghost);
+
+      if (question) {
+        const sprite = new THREE.Sprite(
+          new THREE.SpriteMaterial({
+            map: question,
+            transparent: true,
+            opacity: this.history.length - entry.ply > 6 ? 0.24 : 0.45,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        sprite.position.set(pos.x, BOARD_TOP + 0.82, pos.z);
+        sprite.scale.setScalar(0.26);
+        this.ghostsGroup.add(sprite);
+      }
+    }
   }
 
   /** 迷雾模式下，只把"看得见的部分"交给 AI，避免它作弊 */
@@ -424,7 +557,17 @@ export class Game {
     this.status = status;
     this.deselect(false);
     this.recomputeCaptured();
+    const beforeMoveVisibility = this.visibility;
     this.refreshVisibility();
+
+    // 敌人在雾里走子：给一个模糊的提示（雾纹 + 闷响），避免无声跳变
+    if (this.fog && beforeMoveVisibility && E.colorOf(move.piece) !== this.viewColor) {
+      if (!beforeMoveVisibility[move.to]) {
+        this.board.rippleFog(move.to, E.colorOf(move.piece) === 'w' ? 0xf0d9a8 : 0x9fb2d0);
+        this.sound.muffle();
+      }
+    }
+
     this.rebuildPieces();
     this.refreshHighlights();
     this.updateUI();

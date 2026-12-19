@@ -254,12 +254,30 @@ export function visibleSquares(state, color) {
   const mask = new Uint8Array(64);
   const { board } = state;
 
+  const own = [];
   for (let sq = 0; sq < 64; sq++) {
     const piece = board[sq];
-    if (piece && colorOf(piece) === color) mask[sq] = 1;
+    if (piece && colorOf(piece) === color) {
+      mask[sq] = 1;
+      own.push(sq);
+    }
   }
 
   for (const move of generatePseudoMoves(state, color)) mask[move.to] = 1;
+
+  // 己方棋子周围一圈也算可见，避免范围边缘上棋子忽隐忽现
+  for (const sq of own) {
+    const f = fileOf(sq);
+    const r = rowOf(sq);
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let dc = -1; dc <= 1; dc++) {
+        const nr = r + dr;
+        const nc = f + dc;
+        if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+        mask[nr * 8 + nc] = 1;
+      }
+    }
+  }
 
   const king = findKing(board, color);
   if (king >= 0 && isSquareAttacked(board, king, opponent(color))) {

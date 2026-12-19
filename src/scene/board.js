@@ -102,43 +102,144 @@ function makeLabelTexture(text) {
 
 /* ------------------------- 迷雾贴图 ------------------------- */
 
-/** 格子上的冷灰雾：中心浓、边缘柔，带一点随机絮状纹理 */
-function makeFogTexture(size = 256) {
+const FOG_SIZE = 512;
+const FOG_CELL = FOG_SIZE / 8;
+/** 雾的颜色与浓度：偏冷的浅灰蓝，能透出底下的棋盘纹理，不像"黑洞" */
+const FOG_COLOR = [150, 163, 186];
+const FOG_ALPHA = 0.58;
+
+/** 每个不可见格子离"可见区"的格数，用来让雾由近到远逐渐变浓 */
+function fogDepths(mask) {
+  const dist = new Int16Array(64).fill(99);
+  const queue = [];
+  for (let sq = 0; sq < 64; sq++) {
+    if (mask && mask[sq]) {
+      dist[sq] = 0;
+      queue.push(sq);
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const sq = queue[i];
+    const f = sq & 7;
+    const r = sq >> 3;
+    for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      const nr = r + dr;
+      const nc = f + dc;
+      if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+      const ns = nr * 8 + nc;
+      if (dist[ns] > dist[sq] + 1) {
+        dist[ns] = dist[sq] + 1;
+        queue.push(ns);
+      }
+    }
+  }
+  return dist;
+}
+
+/**
+ * 迷雾画布：看不见的格子用柔和径向渐变铺满，相邻格子自然融合成一整片雾；
+ * 可见区外沿再描一圈暖金细线，一眼能看出"我看到哪"。
+ */
+function paintFog(ctx, mask, { glow = true } = {}) {
+  ctx.clearRect(0, 0, FOG_SIZE, FOG_SIZE);
+  if (!mask) return;
+
+  const r = FOG_CELL * 1.05;
+  const depths = fogDepths(mask);
+  for (let sq = 0; sq < 64; sq++) {
+    if (mask[sq]) continue;
+    const file = sq & 7;
+    const row = sq >> 3;
+    const cx = (file + 0.5) * FOG_CELL;
+    const cy = (row + 0.5) * FOG_CELL;
+    // 离可见区越远越浓：边缘薄、深处厚，整体像一层有厚度的雾
+    const a0 = FOG_ALPHA * Math.min(1, 0.5 + 0.11 * Math.min(5, depths[sq]));
+    const grad = ctx.createRadialGradient(cx, cy, FOG_CELL * 0.15, cx, cy, r);
+    grad.addColorStop(0, `rgba(${FOG_COLOR.join(',')}, ${a0})`);
+    grad.addColorStop(0.62, `rgba(${FOG_COLOR.join(',')}, ${a0 * 0.92})`);
+    grad.addColorStop(0.88, `rgba(${FOG_COLOR.join(',')}, ${a0 * 0.55})`);
+    grad.addColorStop(1, `rgba(${FOG_COLOR.join(',')}, 0)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  }
+
+  if (!glow) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(244, 208, 146, 0.62)';
+  ctx.lineWidth = 3;
+  ctx.shadowColor = 'rgba(255, 214, 150, 0.9)';
+  ctx.shadowBlur = 10;
+  for (let sq = 0; sq < 64; sq++) {
+    if (!mask[sq]) continue;
+    const file = sq & 7;
+    const row = sq >> 3;
+    const x0 = file * FOG_CELL;
+    const y0 = row * FOG_CELL;
+    const edges = [
+      [file, row - 1, x0, y0, x0 + FOG_CELL, y0],
+      [file, row + 1, x0, y0 + FOG_CELL, x0 + FOG_CELL, y0 + FOG_CELL],
+      [file - 1, row, x0, y0, x0, y0 + FOG_CELL],
+      [file + 1, row, x0 + FOG_CELL, y0, x0 + FOG_CELL, y0 + FOG_CELL],
+    ];
+    for (const [nf, nr, ax, ay, bx, by] of edges) {
+      if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
+      if (mask[nr * 8 + nf]) continue;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/** 迷雾的 alpha 蒙版：白 = 有雾，给飘动噪声层用 */
+function paintFogMask(ctx, mask) {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, FOG_SIZE, FOG_SIZE);
+  if (!mask) return;
+  const r = FOG_CELL * 1.05;
+  const depths = fogDepths(mask);
+  for (let sq = 0; sq < 64; sq++) {
+    if (mask[sq]) continue;
+    const cx = ((sq & 7) + 0.5) * FOG_CELL;
+    const cy = ((sq >> 3) + 0.5) * FOG_CELL;
+    const a = Math.min(1, 0.5 + 0.11 * Math.min(5, depths[sq]));
+    const grad = ctx.createRadialGradient(cx, cy, FOG_CELL * 0.1, cx, cy, r);
+    grad.addColorStop(0, `rgba(255,255,255,${a})`);
+    grad.addColorStop(0.85, `rgba(210,210,210,${a * 0.8})`);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  }
+}
+
+/** 缓慢飘动的雾纹（可平铺） */
+function makeMistTexture(size = 256) {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = size;
   const ctx = canvas.getContext('2d');
-
-  const grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-  grad.addColorStop(0, 'rgba(16, 20, 29, 0.94)');
-  grad.addColorStop(0.55, 'rgba(18, 23, 33, 0.92)');
-  grad.addColorStop(0.86, 'rgba(21, 27, 38, 0.86)');
-  grad.addColorStop(1, 'rgba(24, 30, 42, 0.72)');
-  ctx.fillStyle = grad;
+  ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, size, size);
 
-  // 絮状纹理，避免大面积死黑
-  let rnd = 1337;
+  let rnd = 20259;
   const rand = () => {
     rnd = (rnd * 16807) % 2147483647;
     return rnd / 2147483647;
   };
-  for (let i = 0; i < 46; i++) {
+  for (let i = 0; i < 60; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = size * (0.05 + rand() * 0.16);
-    const light = rand() > 0.5;
+    const r = size * (0.06 + rand() * 0.16);
     const blob = ctx.createRadialGradient(x, y, 0, x, y, r);
-    blob.addColorStop(0, light ? 'rgba(96, 112, 140, 0.10)' : 'rgba(8, 10, 16, 0.12)');
-    blob.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    blob.addColorStop(0, `rgba(255, 255, 255, ${0.16 + rand() * 0.2})`);
+    blob.addColorStop(1, 'rgba(255, 255, 255, 0)');
     ctx.fillStyle = blob;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
   }
-
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 8;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1.5, 1.5);
   return tex;
 }
 
@@ -273,56 +374,121 @@ export function createBoard() {
   fogGroup.visible = false;
   group.add(fogGroup);
 
-  const fogTexture = makeFogTexture();
-  const fogGeo = new THREE.PlaneGeometry(1.03, 1.03);
-  const fogQuads = [];
-  for (let sq = 0; sq < 64; sq++) {
-    const mat = new THREE.MeshBasicMaterial({
+  const fogCanvas = document.createElement('canvas');
+  fogCanvas.width = fogCanvas.height = FOG_SIZE;
+  const fogCtx = fogCanvas.getContext('2d');
+  const fogTexture = new THREE.CanvasTexture(fogCanvas);
+  fogTexture.colorSpace = THREE.SRGBColorSpace;
+  fogTexture.anisotropy = 8;
+
+  const fogMaskCanvas = document.createElement('canvas');
+  fogMaskCanvas.width = fogMaskCanvas.height = FOG_SIZE;
+  const fogMaskCtx = fogMaskCanvas.getContext('2d');
+  const fogMaskTexture = new THREE.CanvasTexture(fogMaskCanvas);
+
+  const fogGeo = new THREE.PlaneGeometry(8, 8);
+  const fogBase = new THREE.Mesh(
+    fogGeo,
+    new THREE.MeshBasicMaterial({
       map: fogTexture,
       transparent: true,
       opacity: 0,
       depthWrite: false,
       toneMapped: false,
-    });
-    const mesh = new THREE.Mesh(fogGeo, mat);
-    mesh.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI * 2);
+    })
+  );
+  fogBase.rotation.x = -Math.PI / 2;
+  fogBase.position.y = BOARD_TOP + 0.0035;
+  fogBase.renderOrder = 1;
+  fogGroup.add(fogBase);
+
+  // 飘动的雾纹：只在有雾的地方显示（alphaMap 用雾的蒙版）
+  const mistTexture = makeMistTexture();
+  const fogMist = new THREE.Mesh(
+    fogGeo,
+    new THREE.MeshBasicMaterial({
+      map: mistTexture,
+      alphaMap: fogMaskTexture,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      toneMapped: false,
+      color: 0xdfe8f5,
+    })
+  );
+  fogMist.rotation.x = -Math.PI / 2;
+  fogMist.position.y = BOARD_TOP + 0.0042;
+  fogMist.renderOrder = 2;
+  fogGroup.add(fogMist);
+
+  let fogLevel = 0;
+  let fogTarget = 0;
+  let currentMask = null;
+
+  // 雾区里的涟漪：敌人在雾中走子时给一个模糊提示
+  const ripples = [];
+  const rippleGeo = new THREE.RingGeometry(0.34, 0.46, 48);
+  function rippleFog(sq, color = 0xf2d39a) {
+    if (!currentMask) return;
     const p = squareToWorld(sq);
-    mesh.position.set(p.x, BOARD_TOP + 0.0035, p.z);
-    mesh.renderOrder = 1;
-    mesh.visible = false;
-    mesh.userData.target = 0;
-    fogGroup.add(mesh);
-    fogQuads[sq] = mesh;
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      toneMapped: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const mesh = new THREE.Mesh(rippleGeo, mat);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(p.x, BOARD_TOP + 0.006, p.z);
+    mesh.renderOrder = 3;
+    group.add(mesh);
+    ripples.push({ mesh, age: 0 });
   }
 
   /**
-   * 设置迷雾：mask 为长度 64、1 = 可见；传 null 关闭迷雾（全部淡出）
+   * 设置迷雾：mask 为长度 64、1 = 可见；传 null 关闭迷雾
    */
   function setFog(mask) {
-    if (mask) fogGroup.visible = true;
-    for (let sq = 0; sq < 64; sq++) {
-      const hidden = mask ? !mask[sq] : false;
-      fogQuads[sq].userData.target = hidden ? 1 : 0;
-      if (hidden) fogQuads[sq].visible = true;
-    }
+    currentMask = mask || null;
+    paintFog(fogCtx, currentMask);
+    paintFogMask(fogMaskCtx, currentMask);
+    fogTexture.needsUpdate = true;
+    fogMaskTexture.needsUpdate = true;
+    fogTarget = currentMask ? 1 : 0;
+    if (currentMask) fogGroup.visible = true;
   }
 
-  function updateFog(dt) {
+  function updateFog(dt, time) {
     if (!fogGroup.visible) return;
-    let any = false;
-    for (const quad of fogQuads) {
-      const target = quad.userData.target;
-      const cur = quad.material.opacity;
-      if (Math.abs(cur - target) < 0.005) {
-        quad.material.opacity = target;
-        quad.visible = target > 0.005;
-      } else {
-        quad.material.opacity = cur + (target - cur) * Math.min(1, dt * 11);
-        quad.visible = true;
-      }
-      if (quad.visible) any = true;
+    if (Math.abs(fogLevel - fogTarget) > 0.004) {
+      fogLevel += (fogTarget - fogLevel) * Math.min(1, dt * 8);
+    } else {
+      fogLevel = fogTarget;
     }
-    if (!any) fogGroup.visible = false;
+    fogBase.material.opacity = fogLevel;
+    fogMist.material.opacity = fogLevel * 0.36;
+    if (fogLevel <= 0.004) {
+      fogGroup.visible = false;
+      return;
+    }
+    // 雾纹缓慢漂移
+    mistTexture.offset.x = (time * 0.012) % 1;
+    mistTexture.offset.y = (time * 0.007) % 1;
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i];
+      r.age += dt;
+      const k = Math.min(1, r.age / 0.7);
+      r.mesh.scale.setScalar(1 + k * 2.4);
+      r.mesh.material.opacity = 0.85 * Math.pow(1 - k, 1.6) * fogLevel;
+      if (k >= 1) {
+        group.remove(r.mesh);
+        r.mesh.material.dispose();
+        ripples.splice(i, 1);
+      }
+    }
   }
 
   /* 高亮层 */
@@ -389,7 +555,7 @@ export function createBoard() {
   }
 
   function update(time, dt = 1 / 60) {
-    updateFog(dt);
+    updateFog(dt, time);
     if (pulseMesh) {
       pulseMesh.material.opacity = 0.5 + Math.sin(time * 5) * 0.35;
       const s = 1 + Math.sin(time * 5) * 0.06;
@@ -397,5 +563,5 @@ export function createBoard() {
     }
   }
 
-  return { group, squares, show, update, clear, setFog };
+  return { group, squares, show, update, clear, setFog, rippleFog };
 }

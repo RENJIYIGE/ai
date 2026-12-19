@@ -171,7 +171,11 @@ export class UI {
         if (entry) {
           const hidden =
             hideColor && entry.move && colorOf(entry.move.piece) !== hideColor;
-          mv.textContent = hidden ? '？' : entry.text;
+          mv.textContent = hidden
+            ? entry.move.captured
+              ? '对手吃子'
+              : '对手走子'
+            : entry.text;
           if (hidden) mv.classList.add('hidden-move');
           if (idx === history.length - 1) mv.classList.add('last');
         } else {
